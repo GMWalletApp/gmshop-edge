@@ -1,4 +1,8 @@
-import { authProviderSecretPurpose } from "#/features/auth/provider-settings";
+import {
+	authProviderSecretPurpose,
+	authProviderSettingKeys,
+	telegramBotTokenSecretPurpose,
+} from "#/features/auth/provider-settings";
 import { exchangeRateSyncSettingKeys } from "#/features/exchange-rates/server/sync";
 import { reencryptSecret, secretKeyIds } from "#/lib/secrets";
 import type { RuntimeConfig } from "#/server/runtime-config";
@@ -14,7 +18,7 @@ const secretSpecs: SecretSpec[] = [
 	{
 		table: "stock_entries",
 		column: "content_encrypted",
-		purpose: "card-secret",
+		purpose: "stock-entry",
 		keyring: "dataEncryptionSecret",
 	},
 	{
@@ -51,6 +55,18 @@ const secretSpecs: SecretSpec[] = [
 		table: "supplier_accounts",
 		column: "credentials_encrypted",
 		purpose: "supplier-account-credentials",
+		keyring: "dataEncryptionSecret",
+	},
+	{
+		table: "supplier_api_keys",
+		column: "secret_encrypted",
+		purpose: "supplier-api-key",
+		keyring: "dataEncryptionSecret",
+	},
+	{
+		table: "telegram_web_support_conversations",
+		column: "email_encrypted",
+		purpose: "telegram-web-support-email",
 		keyring: "dataEncryptionSecret",
 	},
 	{
@@ -117,10 +133,11 @@ export async function progressivelyReencryptSecrets(
 			.all<{ id: string; encrypted: string }>();
 		const updates: D1PreparedStatement[] = [];
 		for (const row of rows.results) {
-			const encrypted = await reencryptSecret(
+			const encrypted = await tryReencryptSecret(
 				row.encrypted,
 				keyring,
 				spec.purpose,
+				{ target: `${spec.table}.${spec.column}`, recordId: row.id },
 			);
 			if (encrypted)
 				updates.push(
@@ -161,7 +178,12 @@ async function reencryptJsonSecretMap(
 		const values = parseSecretMap(row.values_json);
 		let changed = false;
 		for (const entry of Object.values(values)) {
-			const rewritten = await reencryptSecret(entry.envelope, keyring, purpose);
+			const rewritten = await tryReencryptSecret(
+				entry.envelope,
+				keyring,
+				purpose,
+				{ target: `${table}.${column}`, recordId: row.id },
+			);
 			if (!rewritten) continue;
 			entry.envelope = rewritten;
 			entry.keyVersion = 1;
@@ -208,32 +230,39 @@ async function reencryptAuthProviderSecrets(
 	limit: number,
 ) {
 	if (!keyring) return 0;
-	const rows = await db
-		.prepare(
-			`SELECT key, value FROM system_settings
-			 WHERE key LIKE 'auth.provider.%.secret' AND is_secret = 1
-			 ORDER BY key LIMIT ?`,
-		)
-		.bind(limit)
-		.all<{ key: string; value: string }>();
+	const currentValuePrefix = `"v1.${secretKeyIds(keyring).current}.%`;
+	const [providerRows, telegramBotTokenRow] = await Promise.all([
+		db
+			.prepare(
+				`SELECT key, value FROM system_settings
+				 WHERE key LIKE 'auth.provider.%.secret' AND is_secret = 1
+				   AND value NOT LIKE ?
+				 ORDER BY key LIMIT ?`,
+			)
+			.bind(currentValuePrefix, limit)
+			.all<{ key: string; value: string }>(),
+		db
+			.prepare(
+				`SELECT key, value FROM system_settings
+				 WHERE key = ? AND is_secret = 1 AND value NOT LIKE ?
+				 LIMIT 1`,
+			)
+			.bind(authProviderSettingKeys.telegramBotToken, currentValuePrefix)
+			.first<{ key: string; value: string }>(),
+	]);
+	const rows = telegramBotTokenRow
+		? [...providerRows.results, telegramBotTokenRow]
+		: providerRows.results;
 	const updates: D1PreparedStatement[] = [];
-	for (const row of rows.results) {
-		const match = /^auth\.provider\.([a-z][a-z0-9_-]{1,63})\.secret$/.exec(
-			row.key,
-		);
-		if (!match?.[1]) continue;
-		let encrypted: unknown;
-		try {
-			encrypted = JSON.parse(row.value);
-		} catch {
-			continue;
-		}
-		if (typeof encrypted !== "string") continue;
-		const next = await reencryptSecret(
-			encrypted,
-			keyring,
-			authProviderSecretPurpose(match[1]),
-		);
+	for (const row of rows) {
+		const purpose = authProviderSettingPurpose(row.key);
+		if (!purpose) continue;
+		const encrypted = parseEncryptedSetting(row.value);
+		if (!encrypted) continue;
+		const next = await tryReencryptSecret(encrypted, keyring, purpose, {
+			target: "system_settings",
+			recordId: row.key,
+		});
 		if (next)
 			updates.push(
 				db
@@ -261,17 +290,16 @@ async function reencryptExchangeRateCredential(
 		.bind(exchangeRateSyncSettingKeys.credential)
 		.first<{ value: string }>();
 	if (!row) return 0;
-	let encrypted: unknown;
-	try {
-		encrypted = JSON.parse(row.value);
-	} catch {
-		return 0;
-	}
-	if (typeof encrypted !== "string") return 0;
-	const rewritten = await reencryptSecret(
+	const encrypted = parseEncryptedSetting(row.value);
+	if (!encrypted) return 0;
+	const rewritten = await tryReencryptSecret(
 		encrypted,
 		keyring,
 		"exchange-rate-provider",
+		{
+			target: "system_settings",
+			recordId: exchangeRateSyncSettingKeys.credential,
+		},
 	);
 	if (!rewritten) return 0;
 	const result = await db
@@ -285,4 +313,41 @@ async function reencryptExchangeRateCredential(
 		)
 		.run();
 	return Number(result.meta.changes ?? 0);
+}
+
+function authProviderSettingPurpose(key: string) {
+	if (key === authProviderSettingKeys.telegramBotToken)
+		return telegramBotTokenSecretPurpose();
+	const match = /^auth\.provider\.([a-z][a-z0-9_-]{1,63})\.secret$/.exec(key);
+	return match?.[1] ? authProviderSecretPurpose(match[1]) : null;
+}
+
+function parseEncryptedSetting(value: string) {
+	try {
+		const parsed: unknown = JSON.parse(value);
+		return typeof parsed === "string" ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+async function tryReencryptSecret(
+	value: string,
+	keyring: string,
+	purpose: string,
+	context: { target: string; recordId: string },
+) {
+	try {
+		return await reencryptSecret(value, keyring, purpose);
+	} catch (error) {
+		console.warn(
+			JSON.stringify({
+				event: "secret_rotation_skipped",
+				target: context.target,
+				recordId: context.recordId,
+				errorName: error instanceof Error ? error.name : "UnknownError",
+			}),
+		);
+		return null;
+	}
 }
